@@ -1,0 +1,519 @@
+import os
+import asyncio
+import discord
+from discord.ext import commands
+import spotipy
+from spotipy.oauth2 import SpotifyClientCredentials
+import yt_dlp
+from dotenv import load_dotenv
+
+load_dotenv()
+
+DISCORD_TOKEN = (os.getenv("DISCORD_TOKEN") or "").strip()
+SPOTIFY_CLIENT_ID = (os.getenv("SPOTIFY_CLIENT_ID") or "").strip()
+SPOTIFY_CLIENT_SECRET = (os.getenv("SPOTIFY_CLIENT_SECRET") or "").strip()
+ALLOWED_CHANNEL_ID = int((os.getenv("ALLOWED_CHANNEL_ID") or "0").strip() or "0")
+
+if not DISCORD_TOKEN or DISCORD_TOKEN.startswith("your_"):
+    raise RuntimeError("Missing or placeholder DISCORD_TOKEN in .env")
+
+sp = None
+if (
+    SPOTIFY_CLIENT_ID
+    and SPOTIFY_CLIENT_SECRET
+    and not SPOTIFY_CLIENT_ID.startswith("your_")
+    and not SPOTIFY_CLIENT_SECRET.startswith("your_")
+):
+    sp = spotipy.Spotify(
+        auth_manager=SpotifyClientCredentials(
+            client_id=SPOTIFY_CLIENT_ID,
+            client_secret=SPOTIFY_CLIENT_SECRET,
+        )
+    )
+
+YTDL_STREAM_OPTIONS = {
+    "format": "bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio/best",
+    "noplaylist": True,
+    "quiet": True,
+    "no_warnings": True,
+    "default_search": "ytsearch",
+    "source_address": "0.0.0.0",
+}
+
+YTDL_SEARCH_OPTIONS = {
+    "extract_flat": "in_playlist",
+    "quiet": True,
+    "no_warnings": True,
+    "default_search": "ytsearch10",
+    "source_address": "0.0.0.0",
+}
+
+YTDL_PLAYLIST_OPTIONS = {
+    "extract_flat": "in_playlist",
+    "quiet": True,
+    "no_warnings": True,
+    "source_address": "0.0.0.0",
+}
+
+FFMPEG_OPTIONS = "-vn -ac 2 -ar 48000"
+# [REMOVED_ORPHAN_OPT] "before_options": "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5",
+# [REMOVED_ORPHAN_DICT]     "options": "-vn",
+# [REMOVED_ORPHAN_BRACE] }
+
+ytdl_stream = yt_dlp.YoutubeDL(YTDL_STREAM_OPTIONS)
+ytdl_search = yt_dlp.YoutubeDL(YTDL_SEARCH_OPTIONS)
+ytdl_playlist = yt_dlp.YoutubeDL(YTDL_PLAYLIST_OPTIONS)
+
+intents = discord.Intents.default()
+intents.message_content = True
+bot = commands.Bot(command_prefix="!", intents=intents)
+
+
+@bot.check
+async def restrict_to_single_channel(ctx: commands.Context) -> bool:
+    if ALLOWED_CHANNEL_ID and ctx.channel.id != ALLOWED_CHANNEL_ID:
+        return False
+    return True
+
+
+queues: dict[int, list[str]] = {}
+play_locks: dict[int, asyncio.Lock] = {}
+
+
+def get_lock(guild_id: int) -> asyncio.Lock:
+    if guild_id not in play_locks:
+        play_locks[guild_id] = asyncio.Lock()
+    return play_locks[guild_id]
+
+
+def is_spotify_url(text: str) -> bool:
+    lower = text.strip().lower()
+    return "open.spotify.com/" in lower or lower.startswith("spotify:")
+
+
+def is_direct_url(text: str) -> bool:
+    lower = text.strip().lower()
+    return lower.startswith("http://") or lower.startswith("https://")
+
+
+def format_duration(seconds: int | float | None) -> str:
+    if not seconds:
+        return "Live/?"
+    total = int(seconds)
+    mins, secs = divmod(total, 60)
+    hours, mins = divmod(mins, 60)
+    if hours:
+        return f"{hours}:{mins:02d}:{secs:02d}"
+    return f"{mins}:{secs:02d}"
+
+
+def get_spotify_tracks(url: str) -> list[str]:
+    if sp is None:
+        raise RuntimeError("Spotify credentials are not configured in .env")
+
+    clean = url.strip()
+    if clean.startswith("spotify:"):
+        parts = clean.split(":")
+        if len(parts) >= 3:
+            clean = f"https://open.spotify.com/{parts[1]}/{parts[2]}"
+
+    queries: list[str] = []
+    if "track/" in clean:
+        track = sp.track(clean)
+        if track and track.get("artists") and track.get("name"):
+            queries.append(f"{track['artists'][0]['name']} - {track['name']}")
+    elif "album/" in clean:
+        results = sp.album_tracks(clean)
+        while results:
+            for item in results.get("items") or []:
+                if item and item.get("artists") and item.get("name"):
+                    queries.append(f"{item['artists'][0]['name']} - {item['name']}")
+            results = sp.next(results) if results.get("next") else None
+    elif "playlist/" in clean:
+        results = sp.playlist_items(clean)
+        while results:
+            for item in results.get("items") or []:
+                track = (item or {}).get("track")
+                if track and track.get("artists") and track.get("name"):
+                    queries.append(f"{track['artists'][0]['name']} - {track['name']}")
+            results = sp.next(results) if results.get("next") else None
+    return queries
+
+
+def search_youtube_top10(query: str) -> list[dict]:
+    info = ytdl_search.extract_info(f"ytsearch10:{query.strip()}", download=False)
+    entries = [e for e in (info.get("entries") or []) if e] if info else []
+    results: list[dict] = []
+    for entry in entries[:10]:
+        vid_id = entry.get("id")
+        url = entry.get("url") or entry.get("webpage_url")
+        if url and not str(url).startswith("http") and vid_id:
+            url = f"https://www.youtube.com/watch?v={vid_id}"
+        elif not url and vid_id:
+            url = f"https://www.youtube.com/watch?v={vid_id}"
+        if not url:
+            continue
+        results.append(
+            {
+                "title": entry.get("title") or "Untitled",
+                "channel": entry.get("uploader") or entry.get("channel") or "Unknown",
+                "duration": format_duration(entry.get("duration")),
+                "url": str(url),
+            }
+        )
+    return results
+
+
+def expand_youtube_url(url: str) -> list[str]:
+    clean = url.strip()
+    if "list=" in clean or "/playlist" in clean.lower():
+        info = ytdl_playlist.extract_info(clean, download=False)
+        entries = [e for e in (info.get("entries") or []) if e] if info else []
+        urls: list[str] = []
+        for entry in entries:
+            vid_url = entry.get("url") or entry.get("webpage_url")
+            vid_id = entry.get("id")
+            if vid_url and str(vid_url).startswith("http"):
+                urls.append(str(vid_url))
+            elif vid_id:
+                urls.append(f"https://www.youtube.com/watch?v={vid_id}")
+        if urls:
+            return urls
+    return [clean]
+
+
+def extract_stream(query: str) -> tuple[str, str]:
+    info = ytdl_stream.extract_info(query, download=False)
+    if not info:
+        raise RuntimeError(f"No results found for: {query}")
+    if "entries" in info:
+        entries = [e for e in (info.get("entries") or []) if e]
+        if not entries:
+            raise RuntimeError(f"No playable entries found for: {query}")
+        info = entries[0]
+
+    if info.get("is_live"):
+        raise RuntimeError("Live streams are not supported.")
+
+    stream_url = info.get("url")
+    if not stream_url:
+        raise RuntimeError(f"Missing audio stream URL for: {query}")
+    return stream_url, info.get("title") or query
+
+
+async def ensure_voice(ctx: commands.Context) -> bool:
+    if not ctx.author.voice or not ctx.author.voice.channel:
+        await ctx.send("Join a voice channel first.")
+        return False
+
+    target_channel = ctx.author.voice.channel
+    if not ctx.voice_client:
+        await target_channel.connect()
+    elif ctx.voice_client.channel != target_channel:
+        await ctx.voice_client.move_to(target_channel)
+    return True
+
+
+async def play_next(ctx: commands.Context):
+    guild_id = ctx.guild.id
+    lock = get_lock(guild_id)
+
+    async with lock:
+        vc = ctx.voice_client
+        if not vc or not vc.is_connected():
+            queues[guild_id] = []
+            return
+
+        if vc.is_playing() or vc.is_paused():
+            return
+
+        queue = queues.setdefault(guild_id, [])
+        if not queue:
+            return
+
+        query = queue.pop(0)
+        loop = asyncio.get_running_loop()
+
+        try:
+            stream_url, title = await loop.run_in_executor(None, extract_stream, query)
+        except Exception as exc:
+            await ctx.send(f"Could not load **{query}**: {exc}")
+            if queue:
+                bot.loop.create_task(play_next(ctx))
+            return
+
+        vc = ctx.voice_client
+        if not vc or not vc.is_connected():
+            return
+
+        source = discord.PCMVolumeTransformer(
+            discord.FFmpegPCMAudio(stream_url, before_options=FFMPEG_BEFORE, options=FFMPEG_OPTIONS),
+            volume=GUILD_VOLUMES.get(guild_id, DEFAULT_VOLUME),
+        )
+
+        def after_playback(error: Exception | None):
+            if error:
+                fut = asyncio.run_coroutine_threadsafe(
+                    ctx.send(f"Playback error: {error}"), bot.loop
+                )
+                try:
+                    fut.result(timeout=5)
+                except Exception:
+                    pass
+            asyncio.run_coroutine_threadsafe(play_next(ctx), bot.loop)
+
+        vc.play(source, after=after_playback)
+        await ctx.send(f"Now playing: **{title}**")
+
+
+@bot.event
+async def on_ready():
+    print(f"Logged in as {bot.user} (ID: {bot.user.id})")
+
+
+
+import asyncio
+import shutil
+import yt_dlp
+
+_DENO_PATH = shutil.which("deno") or r"C:\Users\keega\AppData\Local\Microsoft\WinGet\Packages\DenoLand.Deno_Microsoft.Winget.Source_8wekyb3d8bbwe\deno.exe"
+FFMPEG_BEFORE = "-nostdin -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 -err_detect ignore_err"
+FFMPEG_OPTIONS = "-vn -ac 2 -ar 48000"
+
+_YTDL_OPTS = {
+    "format": "bestaudio/best",
+    "noplaylist": True,
+    "quiet": True,
+    "no_warnings": False,
+    "default_search": "ytsearch",
+}
+if _DENO_PATH:
+    _YTDL_OPTS["js_runtimes"] = {"deno": {"executable": _DENO_PATH}}
+
+_YTDL = yt_dlp.YoutubeDL(_YTDL_OPTS)
+
+GUILD_VOLUMES: dict[int, float] = {}
+DEFAULT_VOLUME = 0.5
+
+async def ensure_requester_voice(ctx):
+    if not ctx.author.voice or not ctx.author.voice.channel:
+        await ctx.send("Join a voice channel first so I know which channel to join.")
+        return None
+
+    target_channel = ctx.author.voice.channel
+    vc = ctx.voice_client
+
+    try:
+        if vc is None or not vc.is_connected():
+            vc = await target_channel.connect(timeout=15.0, reconnect=True)
+        elif vc.channel.id != target_channel.id:
+            await vc.move_to(target_channel)
+        return vc
+    except Exception as exc:
+        print(f"[Voice Join Error] channel={target_channel.name} ({target_channel.id}) -> {type(exc).__name__}: {exc}")
+        await ctx.send(f"Could not join **{target_channel.name}**: `{type(exc).__name__}`")
+        return None
+
+async def resolve_stream(query: str):
+    loop = asyncio.get_running_loop()
+    search_target = query if query.startswith(("http://", "https://")) else f"ytsearch1:{query}"
+    info = await loop.run_in_executor(None, lambda: _YTDL.extract_info(search_target, download=False))
+    if isinstance(info, dict) and info.get("entries"):
+        info = info["entries"][0]
+    if not isinstance(info, dict):
+        return None, None, {}
+    headers = info.get("http_headers") if isinstance(info.get("http_headers"), dict) else {}
+    return info.get("title") or query, info.get("url"), headers
+
+# [REMOVED_DUP_PLAY] async def play(ctx: commands.Context, *, query: str):
+# [REMOVED_DUP_PLAY]     if not is_spotify_url(query):
+# [REMOVED_DUP_PLAY]         return await ctx.send(
+# [REMOVED_DUP_PLAY]             "`!play` is for Spotify links. Use `!yt <search or YouTube URL>` for YouTube."
+# [REMOVED_DUP_PLAY]         )
+# [REMOVED_DUP_PLAY] 
+# [REMOVED_DUP_PLAY]     if not await ensure_voice(ctx):
+# [REMOVED_DUP_PLAY]         return
+# [REMOVED_DUP_PLAY] 
+# [REMOVED_DUP_PLAY]     guild_id = ctx.guild.id
+# [REMOVED_DUP_PLAY]     queues.setdefault(guild_id, [])
+# [REMOVED_DUP_PLAY]     loop = asyncio.get_running_loop()
+# [REMOVED_DUP_PLAY] 
+# [REMOVED_DUP_PLAY]     await ctx.send("Fetching Spotify metadata...")
+# [REMOVED_DUP_PLAY]     try:
+# [REMOVED_DUP_PLAY]         tracks = await loop.run_in_executor(None, get_spotify_tracks, query)
+# [REMOVED_DUP_PLAY]     except Exception as exc:
+# [REMOVED_DUP_PLAY]         return await ctx.send(f"Spotify error: {exc}")
+# [REMOVED_DUP_PLAY] 
+# [REMOVED_DUP_PLAY]     if not tracks:
+# [REMOVED_DUP_PLAY]         return await ctx.send("No playable tracks found in that Spotify link.")
+# [REMOVED_DUP_PLAY] 
+# [REMOVED_DUP_PLAY]     queues[guild_id].extend(tracks)
+# [REMOVED_DUP_PLAY]     await ctx.send(f"Queued **{len(tracks)}** track(s) from Spotify.")
+# [REMOVED_DUP_PLAY] 
+# [REMOVED_DUP_PLAY]     if not ctx.voice_client.is_playing() and not ctx.voice_client.is_paused():
+# [REMOVED_DUP_PLAY]         await play_next(ctx)
+# [REMOVED_DUP_PLAY] 
+# [REMOVED_DUP_PLAY] 
+@bot.command()
+async def yt(ctx: commands.Context, *, query: str):
+    guild_id = ctx.guild.id
+    queues.setdefault(guild_id, [])
+    loop = asyncio.get_running_loop()
+
+    if is_direct_url(query):
+        if not await ensure_voice(ctx):
+            return
+        try:
+            items = await loop.run_in_executor(None, expand_youtube_url, query)
+        except Exception as exc:
+            return await ctx.send(f"YouTube error: {exc}")
+
+        queues[guild_id].extend(items)
+        if len(items) > 1:
+            await ctx.send(f"Queued **{len(items)}** video(s) from YouTube.")
+        else:
+            await ctx.send("Queued YouTube link.")
+
+        if not ctx.voice_client.is_playing() and not ctx.voice_client.is_paused():
+            await play_next(ctx)
+        return
+
+    try:
+        results = await loop.run_in_executor(None, search_youtube_top10, query)
+    except Exception as exc:
+        return await ctx.send(f"YouTube search error: {exc}")
+
+    if not results:
+        return await ctx.send(f"No YouTube results found for: **{query}**")
+
+    lines = [f"**Top {len(results)} YouTube results for `{query}`** (reply `1`–`{len(results)}` or `cancel`):"]
+    for idx, item in enumerate(results, start=1):
+        lines.append(f"`{idx}.` {item['title']} — *{item['channel']}* [{item['duration']}]")
+
+    prompt_msg = await ctx.send("\n".join(lines))
+
+    def check_reply(m: discord.Message) -> bool:
+        if m.author.id != ctx.author.id or m.channel.id != ctx.channel.id:
+            return False
+        txt = m.content.strip().lower()
+        if txt == "cancel":
+            return True
+        if txt.isdigit():
+            num = int(txt)
+            return 1 <= num <= len(results)
+        return False
+
+    try:
+        reply = await bot.wait_for("message", check=check_reply, timeout=30.0)
+    except asyncio.TimeoutError:
+        return await prompt_msg.edit(content=f"Selection timed out for `{query}`.")
+
+    if reply.content.strip().lower() == "cancel":
+        return await ctx.send("Selection cancelled.")
+
+    chosen = results[int(reply.content.strip()) - 1]
+    if not await ensure_voice(ctx):
+        return
+
+    queues[guild_id].append(chosen["url"])
+    await ctx.send(f"Queued **#{reply.content.strip()}**: **{chosen['title']}**")
+
+    if not ctx.voice_client.is_playing() and not ctx.voice_client.is_paused():
+        await play_next(ctx)
+
+
+@bot.command()
+async def skip(ctx: commands.Context):
+    if ctx.voice_client and (ctx.voice_client.is_playing() or ctx.voice_client.is_paused()):
+        ctx.voice_client.stop()
+        await ctx.send("Skipped.")
+    else:
+        await ctx.send("Nothing is playing right now.")
+
+
+@bot.command()
+async def stop(ctx: commands.Context):
+    queues[ctx.guild.id] = []
+    if ctx.voice_client:
+        await ctx.voice_client.disconnect()
+        await ctx.send("Stopped and disconnected.")
+
+
+@bot.command(name="play")
+async def play(ctx, *, query: str = ""):
+    query = query.strip()
+    if not query:
+        await ctx.send("Provide a song name or link, e.g. `!play Blue in Green`.")
+        return
+
+    vc = await ensure_requester_voice(ctx)
+    if vc is None:
+        return
+
+    if ("open.spotify.com/track/" in query or query.startswith("spotify:track:")) and "sp" in globals():
+        try:
+            track = sp.track(query)
+            artists = ", ".join(a["name"] for a in track.get("artists", []))
+            query = f"{track['name']} {artists}".strip()
+        except Exception as exc:
+            print(f"[Spotify Lookup Warning] {type(exc).__name__}: {exc}")
+
+    try:
+        title, stream_url, stream_headers = await resolve_stream(query)
+    except Exception as exc:
+        print(f"[Stream Resolve Error] {type(exc).__name__}: {exc}")
+        await ctx.send("Failed to resolve audio stream.")
+        return
+
+    if not stream_url:
+        await ctx.send("No playable audio stream was found.")
+        return
+
+    if vc.is_playing() or vc.is_paused():
+        vc.stop()
+
+    hdr_args = ""
+    if isinstance(stream_headers, dict) and stream_headers.get("User-Agent"):
+        ua = stream_headers["User-Agent"].replace('"', "")
+        hdr_args = f' -user_agent "{ua}"'
+    raw_source = discord.FFmpegPCMAudio(
+        stream_url,
+        before_options=FFMPEG_BEFORE + hdr_args,
+        options=FFMPEG_OPTIONS,
+    )
+    current_vol = GUILD_VOLUMES.get(ctx.guild.id, DEFAULT_VOLUME)
+    source = discord.PCMVolumeTransformer(raw_source, volume=current_vol)
+
+    def _after(err):
+        if err:
+            print(f"[Playback Error] {err}")
+        asyncio.run_coroutine_threadsafe(play_next(ctx), bot.loop)
+
+    vc.play(source, after=_after)
+    await ctx.send(f"Joined **{vc.channel.name}** and started **{title}**.")
+
+
+@bot.command(name="vol", aliases=["Vol", "VOL", "volume", "Volume"])
+async def set_volume(ctx, level: int | None = None):
+    if ctx.guild is None:
+        return
+
+    if level is None:
+        cur_pct = round(GUILD_VOLUMES.get(ctx.guild.id, DEFAULT_VOLUME) * 100)
+        await ctx.send(f"Current volume: **{cur_pct}%** (use `!vol 0-100`).")
+        return
+
+    if level < 0 or level > 100:
+        await ctx.send("Volume must be between **0** and **100** (e.g., `!vol 50`).")
+        return
+
+    scalar = level / 100.0
+    GUILD_VOLUMES[ctx.guild.id] = scalar
+
+    vc = ctx.voice_client
+    if vc and vc.source and isinstance(vc.source, discord.PCMVolumeTransformer):
+        vc.source.volume = scalar
+
+    await ctx.send(f"Volume set to **{level}%**.")
+
+bot.run(DISCORD_TOKEN)
